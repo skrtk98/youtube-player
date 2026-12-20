@@ -59,3 +59,7 @@ Quitting, starting another playback, or receiving SIGTERM/SIGHUP stops the playe
 - ffplay exits with code 0 even when it can't open the audio device, so that case shows as "finished" rather than as a failure.
 - YouTube Music search results carry no track length, so it shows as `-:--` (the GUI shows it once playback starts).
 - Cookie login was only tested for argument handling; there was no logged-in browser on the development machine.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
