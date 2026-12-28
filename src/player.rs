@@ -1,8 +1,11 @@
 //! Playback through an external player (mpv preferred, ffplay as fallback).
 
 use anyhow::{Context, Result, bail};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
-
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::mpv_ipc::{self, MpvIpc};
@@ -61,6 +64,42 @@ pub enum Outcome {
     Failed(String),
 }
 
+/// What ffplay logs (at `error` level) once every audio device configuration
+/// has been rejected. It still exits with code 0 afterwards.
+const FFPLAY_AUDIO_FAILURE: &[u8] = b"audio open failed";
+
+/// Drains ffplay's stderr on a thread, watching for an audio-open failure.
+struct FfplayLog {
+    audio_failed: Arc<AtomicBool>,
+    reader: JoinHandle<()>,
+}
+
+impl FfplayLog {
+    fn watch(stderr: impl Read + Send + 'static) -> Self {
+        let audio_failed = Arc::new(AtomicBool::new(false));
+        let flag = audio_failed.clone();
+        let reader = thread::spawn(move || {
+            let mut stderr = BufReader::new(stderr);
+            // Bytes, not `String`: titles and metadata need not be UTF-8, and
+            // the pipe must keep being drained so ffplay never blocks on it.
+            let mut line = Vec::new();
+            while stderr.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                if line
+                    .windows(FFPLAY_AUDIO_FAILURE.len())
+                    .any(|w| w == FFPLAY_AUDIO_FAILURE)
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                line.clear();
+            }
+        });
+        FfplayLog {
+            audio_failed,
+            reader,
+        }
+    }
+}
+
 /// A running playback. All spawned processes are killed when this is dropped.
 pub struct Playback {
     pub video: Video,
@@ -70,8 +109,10 @@ pub struct Playback {
     ipc: Option<MpvIpc>,
     /// Optional downloader feeding the player (ffplay backend only).
     downloader: Option<GroupChild>,
+    /// ffplay's log (ffplay backend only).
+    ffplay_log: Option<FfplayLog>,
     player: GroupChild,
-    /// When the player exit was first seen (used to let the IPC thread drain).
+    /// When the player exit was first seen (used to let reader threads drain).
     exited_at: Option<Instant>,
 }
 
@@ -84,6 +125,19 @@ impl Playback {
     /// `Some` once the player has exited.
     pub fn poll(&mut self) -> Option<Outcome> {
         let exit = self.player.poll_exit()?;
+        // Checked before the downloader: once ffplay gives up, yt-dlp can fail
+        // on the broken pipe, which would hide the real cause.
+        if let Some(log) = &self.ffplay_log {
+            let exited_at = *self.exited_at.get_or_insert_with(Instant::now);
+            if !log.reader.is_finished() && exited_at.elapsed() < Duration::from_secs(1) {
+                return None;
+            }
+            if log.audio_failed.load(Ordering::SeqCst) {
+                return Some(Outcome::Failed(
+                    "ffplay could not open the audio device".to_string(),
+                ));
+            }
+        }
         // If the downloader failed with a real exit code, that is the root cause.
         // (A signal such as SIGPIPE just means the player stopped reading.)
         if let Some(Exit::Code(c)) = self.downloader.as_mut().and_then(|d| d.poll_exit())
@@ -146,6 +200,7 @@ pub fn play(
 ) -> Result<Playback> {
     let url = video.url();
     let mut ipc = None;
+    let mut ffplay_log = None;
     let (downloader, player) = match backend {
         Backend::Mpv => {
             let mut cmd = Command::new("mpv");
@@ -197,13 +252,16 @@ pub fn play(
             let mut ff = Command::new("ffplay");
             quiet(&mut ff)
                 .stdin(Stdio::from(pipe))
-                .args(["-autoexit", "-loglevel", "quiet", "-window_title"])
+                .stderr(Stdio::piped())
+                .args(["-autoexit", "-loglevel", "error", "-window_title"])
                 .arg(&video.title);
             if audio_only {
                 ff.arg("-nodisp");
             }
             ff.arg("-");
-            let player = GroupChild::spawn(&mut ff).context("failed to start ffplay")?;
+            let mut player = GroupChild::spawn(&mut ff).context("failed to start ffplay")?;
+            let stderr = player.inner_mut().stderr.take().expect("stderr was piped");
+            ffplay_log = Some(FfplayLog::watch(stderr));
             (Some(dl), player)
         }
     };
@@ -212,6 +270,7 @@ pub fn play(
         audio_only,
         ipc,
         downloader,
+        ffplay_log,
         player,
         exited_at: None,
     })
@@ -227,6 +286,67 @@ mod tests {
             Outcome::Stopped => "stopped".into(),
             Outcome::Failed(e) => format!("failed: {e}"),
         }
+    }
+
+    use crate::youtube::Source;
+
+    fn sh(script: &str) -> GroupChild {
+        let mut cmd = Command::new("sh");
+        quiet(&mut cmd).stderr(Stdio::piped()).args(["-c", script]);
+        GroupChild::spawn(&mut cmd).unwrap()
+    }
+
+    /// Run `script` as a stand-in for ffplay and wait for the outcome.
+    fn ffplay_outcome(script: &str, downloader: Option<GroupChild>) -> String {
+        let mut player = sh(script);
+        let log = FfplayLog::watch(player.inner_mut().stderr.take().unwrap());
+        let mut playback = Playback {
+            video: Video {
+                id: "id".into(),
+                title: "title".into(),
+                source: Source::YouTube,
+                channel: String::new(),
+                duration: None,
+            },
+            audio_only: true,
+            ipc: None,
+            downloader,
+            ffplay_log: Some(log),
+            player,
+            exited_at: None,
+        };
+        let start = Instant::now();
+        loop {
+            if let Some(o) = playback.poll() {
+                return kind(o);
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no outcome");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    const AUDIO_FAILED: &str = "failed: ffplay could not open the audio device";
+
+    #[test]
+    fn ffplay_audio_open_failure_is_not_finished() {
+        let script = r"printf '\377\nNo more combinations to try, audio open failed\n' >&2";
+        assert_eq!(ffplay_outcome(script, None), AUDIO_FAILED);
+    }
+
+    #[test]
+    fn ffplay_audio_failure_wins_over_downloader_error() {
+        let mut dl = sh("exit 1");
+        while dl.poll_exit().is_none() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let script = "echo 'audio open failed' >&2";
+        assert_eq!(ffplay_outcome(script, Some(dl)), AUDIO_FAILED);
+    }
+
+    #[test]
+    fn ffplay_other_errors_still_finish() {
+        let script = "echo 'Invalid data found when processing input' >&2";
+        assert_eq!(ffplay_outcome(script, None), "finished");
     }
 
     #[test]
